@@ -1,0 +1,31 @@
+version: "3.9"
+
+networks:
+  researcher-net:
+    driver: bridge
+
+services:
+  researcher:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    networks: [researcher-net]
+    environment:
+      NODE_ENV: production
+      # P2P configuration
+      LIBP2P_LISTEN_ADDRESSES: "/ip4/0.0.0.0/tcp/4001"
+      # Coordinator bootstrap peers
+      COORDINATOR_MULTIADDR: "/dns4/coordinator.behemoth.network/tcp/4001/p2p/QmXXX"
+      # Solana wallet configuration
+      SOLANA_RPC_URL: "https://api.mainnet-beta.solana.com"
+      # WALLET_PATH: "/app/wallet/keypair.json"
+    ports:
+      # P2P port
+      - "4001:4001"
+    volumes:
+      # Mount wallet (optional)
+      - ./wallet:/app/wallet:ro
+    entrypoint: ["bun", "run", "src/index.ts"]
+    command: ["stake", "--amount", "1000"]
+
