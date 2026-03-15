@@ -97,7 +97,7 @@ export async function createP2PNode(config: P2PNodeConfig): Promise<P2PNode> {
 
   // Derive the libp2p Ed25519 identity from the Solana wallet seed so that
   // the peerId is deterministically bound to the on-chain Solana public key.
-  let libp2pPrivateKey: Awaited<ReturnType<typeof generateKeyPairFromSeed>> | undefined;
+  let libp2pPrivateKey: any;
   if (config.wallet) {
     const seed = config.wallet.getSeed();
     libp2pPrivateKey = await generateKeyPairFromSeed('Ed25519', seed);
@@ -107,7 +107,7 @@ export async function createP2PNode(config: P2PNodeConfig): Promise<P2PNode> {
   // Create libp2p node with full stack
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const node: any = await createLibp2p({
-    privateKey: libp2pPrivateKey,
+    privateKey: libp2pPrivateKey as any,
     addresses: {
       listen: config.listenAddresses,
     },
