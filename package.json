@@ -1,5 +1,5 @@
 {
-  "name": "@behemoth/researcher",
+  "name": "@inkwell-finance/behemoth-researcher",
   "version": "0.1.0",
   "description": "Behemoth researcher CLI and compute node",
   "private": false,
@@ -16,10 +16,11 @@
     "cli": "tsx src/cli/index.ts",
     "test": "vitest",
     "lint": "eslint src/",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist node_modules"
   },
   "dependencies": {
-    "@inkwell-finance/protocol": "^0.1.0",
+    "@inkwell-finance/behemoth-protocol": "^0.1.0",
     "@chainsafe/libp2p-gossipsub": "^14.1.2",
     "@chainsafe/libp2p-noise": "^17.0.0",
     "@chainsafe/libp2p-yamux": "^8.0.1",

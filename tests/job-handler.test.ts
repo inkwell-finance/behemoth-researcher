@@ -4,7 +4,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { JobHandler, JobHandlerConfig } from '../src/compute/job-handler';
-import { BacktestJob } from '@inkwell-finance/protocol';
+import { BacktestJob } from '@inkwell-finance/behemoth-protocol';
 
 // Mock dependencies
 vi.mock('../src/compute/sandbox', () => ({

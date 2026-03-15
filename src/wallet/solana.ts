@@ -1,6 +1,149 @@
 /**
  * Solana wallet integration for signing and staking.
+ *
+ * Signing uses the Node.js built-in `crypto` module with the Ed25519 algorithm.
+ * When a real Solana keypair file (64-byte secret key in JSON format) is provided
+ * via `keypairPath`, the first 32 bytes are used as the private key seed and the
+ * last 32 bytes are the canonical public key.  When no file is present a fresh
+ * Ed25519 key pair is generated at startup and the public key is encoded in
+ * base58 so that it satisfies the protocol's researcher address format.
  */
+
+import { createPrivateKey, createPublicKey, sign, verify, generateKeyPairSync, createHash } from 'crypto';
+import { readFileSync } from 'fs';
+import logger from '../shared/logger.js';
+
+// ---------------------------------------------------------------------------
+// Base58 helpers (no external deps — Solana uses Bitcoin's base58check alphabet)
+// ---------------------------------------------------------------------------
+
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+function encodeBase58(bytes: Uint8Array): string {
+  let leadingZeros = 0;
+  for (const b of bytes) {
+    if (b === 0) leadingZeros++;
+    else break;
+  }
+
+  const digits: number[] = [0];
+  for (const byte of bytes) {
+    let carry = byte;
+    for (let i = 0; i < digits.length; i++) {
+      carry += digits[i] << 8;
+      digits[i] = carry % 58;
+      carry = Math.floor(carry / 58);
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = Math.floor(carry / 58);
+    }
+  }
+
+  return (
+    '1'.repeat(leadingZeros) +
+    digits
+      .reverse()
+      .map(d => BASE58_ALPHABET[d])
+      .join('')
+  );
+}
+
+function decodeBase58(s: string): Uint8Array {
+  const bytes = [0];
+  for (const char of s) {
+    const value = BASE58_ALPHABET.indexOf(char);
+    if (value < 0) throw new Error(`Invalid base58 character: ${char}`);
+    let carry = value;
+    for (let i = 0; i < bytes.length; i++) {
+      carry += bytes[i] * 58;
+      bytes[i] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+
+  let leadingZeros = 0;
+  for (const char of s) {
+    if (char === '1') leadingZeros++;
+    else break;
+  }
+
+  return new Uint8Array([...new Array(leadingZeros).fill(0), ...bytes.reverse()]);
+}
+
+// ---------------------------------------------------------------------------
+// Key material holder
+// ---------------------------------------------------------------------------
+
+interface Ed25519KeyPair {
+  /** DER/PEM private key for use with crypto.sign */
+  privateKey: ReturnType<typeof createPrivateKey>;
+  /** DER/PEM public key for use with crypto.verify */
+  publicKey: ReturnType<typeof createPublicKey>;
+  /** Base58-encoded 32-byte raw public key (Solana address format) */
+  publicKeyBase58: string;
+  /** Raw 32-byte ed25519 seed (private key material) */
+  seed: Uint8Array;
+}
+
+/**
+ * Build an Ed25519KeyPair from a 64-byte Solana keypair buffer.
+ * Solana's JSON keypair is [secretSeed(32), pubkey(32)].
+ */
+function keypairFromSolanaBytes(raw: Uint8Array): Ed25519KeyPair {
+  if (raw.length !== 64) {
+    throw new Error(`Expected 64-byte Solana keypair, got ${raw.length}`);
+  }
+  const seed = raw.slice(0, 32);
+  const pubkeyBytes = raw.slice(32, 64);
+
+  // DER-encode the Ed25519 private key from its 32-byte seed:
+  //   SEQUENCE { SEQUENCE { OID 1.3.101.112 } OCTET STRING { OCTET STRING { <seed> } } }
+  const oid = Buffer.from('302e020100300506032b657004220420', 'hex');
+  const der = Buffer.concat([oid, seed]);
+
+  const privateKey = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+  const publicKey = createPublicKey(privateKey);
+
+  return {
+    privateKey,
+    publicKey,
+    publicKeyBase58: encodeBase58(pubkeyBytes),
+    seed,
+  };
+}
+
+/**
+ * Generate a fresh Ed25519 key pair.
+ */
+function generateEd25519KeyPair(): Ed25519KeyPair {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+
+  // Extract the 32-byte raw public key from the DER-encoded SubjectPublicKeyInfo.
+  // DER for Ed25519 pubkey: 302a300506032b6570032100 + 32 bytes
+  const pubkeyDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+  const pubkeyBytes = pubkeyDer.slice(pubkeyDer.length - 32);
+
+  // Extract the 32-byte seed from the PKCS8 DER-encoded private key.
+  // PKCS8 Ed25519: 302e020100300506032b657004220420 (16 bytes OID header) + 32-byte seed
+  const privkeyDer = privateKey.export({ type: 'pkcs8', format: 'der' }) as Buffer;
+  const seed = new Uint8Array(privkeyDer.slice(privkeyDer.length - 32));
+
+  return {
+    privateKey,
+    publicKey,
+    publicKeyBase58: encodeBase58(pubkeyBytes),
+    seed,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Public interfaces
+// ---------------------------------------------------------------------------
 
 export interface WalletConfig {
   keypairPath?: string;
@@ -11,34 +154,64 @@ export interface Wallet {
   publicKey: string;
   sign(message: Uint8Array): Promise<Uint8Array>;
   getBalance(): Promise<number>;
+  /**
+   * Returns the 32-byte ed25519 seed for this wallet.
+   * Handle with care — this is raw private key material.
+   */
+  getSeed(): Uint8Array;
 }
 
 /**
  * Load or create a Solana wallet.
+ *
+ * If `keypairPath` points to a Solana JSON keypair file (an array of 64
+ * numbers) that file is loaded.  Otherwise a fresh ephemeral key pair is
+ * generated for this process lifetime — useful for development and testing.
  */
 export async function loadWallet(config: WalletConfig): Promise<Wallet> {
-  // In production:
-  // 1. Load keypair from file
-  // 2. Connect to Solana RPC
-  // 3. Return wallet interface
-  
+  let kp: Ed25519KeyPair;
+
+  if (config.keypairPath) {
+    try {
+      const raw = JSON.parse(readFileSync(config.keypairPath, 'utf8')) as number[];
+      kp = keypairFromSolanaBytes(new Uint8Array(raw));
+      logger.info({ keypairPath: config.keypairPath }, 'Loaded wallet keypair');
+    } catch (err) {
+      logger.warn({ err, keypairPath: config.keypairPath }, 'Could not load keypair, generating ephemeral key');
+      kp = generateEd25519KeyPair();
+    }
+  } else {
+    logger.warn('No keypairPath provided — generating ephemeral Ed25519 key pair');
+    kp = generateEd25519KeyPair();
+  }
+
+  // Capture for closure
+  const capturedKp = kp;
+
   return {
-    publicKey: 'placeholder-pubkey',
-    
+    publicKey: capturedKp.publicKeyBase58,
+
     async sign(message: Uint8Array): Promise<Uint8Array> {
-      // Sign with keypair
-      return new Uint8Array();
+      // crypto.sign with null algorithm uses the key's own algorithm (Ed25519).
+      const sig = sign(null, Buffer.from(message), capturedKp.privateKey);
+      return new Uint8Array(sig);
     },
-    
+
     async getBalance(): Promise<number> {
-      // Query Solana balance
+      // Production: query Solana RPC for SOL/USDC balance.
       return 0;
+    },
+
+    getSeed(): Uint8Array {
+      // Return a copy so callers cannot mutate our internal key material.
+      return capturedKp.seed.slice();
     },
   };
 }
 
 /**
  * Sign a message for proof of authorship.
+ * Returns the 64-byte Ed25519 signature as a base64 string.
  */
 export async function signMessage(
   wallet: Wallet,
@@ -50,16 +223,39 @@ export async function signMessage(
 }
 
 /**
- * Verify a signature.
+ * Verify an Ed25519 signature produced by `signMessage` / `wallet.sign`.
+ *
+ * @param publicKeyBase58 - Base58-encoded 32-byte Ed25519 public key
+ * @param message         - The original plaintext message
+ * @param signatureBase64 - Base64-encoded 64-byte signature
  */
 export function verifySignature(
-  publicKey: string,
+  publicKeyBase58: string,
   message: string,
-  signature: string
+  signatureBase64: string
 ): boolean {
-  // In production: use @solana/web3.js to verify
-  return true;
+  try {
+    const pubkeyBytes = decodeBase58(publicKeyBase58);
+    if (pubkeyBytes.length !== 32) return false;
+
+    // DER-encode the 32-byte raw public key as SubjectPublicKeyInfo for Ed25519:
+    //   302a300506032b6570032100 + <32 bytes>
+    const spkiHeader = Buffer.from('302a300506032b6570032100', 'hex');
+    const der = Buffer.concat([spkiHeader, pubkeyBytes]);
+    const publicKey = createPublicKey({ key: der, format: 'der', type: 'spki' });
+
+    const msgBuf = Buffer.from(message, 'utf8');
+    const sigBuf = Buffer.from(signatureBase64, 'base64');
+
+    return verify(null, msgBuf, publicKey, sigBuf);
+  } catch {
+    return false;
+  }
 }
+
+// ---------------------------------------------------------------------------
+// Signed result structure
+// ---------------------------------------------------------------------------
 
 /**
  * Signed result structure for backtest results.
@@ -73,19 +269,23 @@ export interface SignedResult<T> {
 
 /**
  * Sign a backtest result for submission to the P2P network.
- * Creates a deterministic message from the result's key fields and signs it.
+ * Creates a deterministic message from the full result object and signs it.
+ *
+ * Canonicalization: The result object is serialized by extracting all keys,
+ * sorting them alphabetically, and then JSON.stringify-ing the sorted object.
+ * This ensures identical serializations regardless of key insertion order.
  */
 export async function signResult<T extends { jobId: string; proposalId: string; score: number; hash: string }>(
   wallet: Wallet,
   result: T
 ): Promise<SignedResult<T>> {
-  // Create deterministic message from key result fields
-  const message = JSON.stringify({
-    jobId: result.jobId,
-    proposalId: result.proposalId,
-    score: result.score,
-    hash: result.hash,
-  });
+  // Create deterministic message from full result object by sorting keys alphabetically
+  const sortedKeys = Object.keys(result).sort();
+  const sortedResult: Record<string, unknown> = {};
+  for (const key of sortedKeys) {
+    sortedResult[key] = result[key as keyof T];
+  }
+  const message = JSON.stringify(sortedResult);
 
   const encoded = new TextEncoder().encode(message);
   const signatureBytes = await wallet.sign(encoded);
@@ -99,57 +299,263 @@ export async function signResult<T extends { jobId: string; proposalId: string; 
   };
 }
 
+// ---------------------------------------------------------------------------
+// Solana on-chain interactions
+// ---------------------------------------------------------------------------
+
+// Lazily import @solana/web3.js so that the rest of the module still loads
+// even if the package is absent (it is listed as a dependency, but guard
+// anyway to produce a clear error message rather than a cryptic import fail).
+async function requireWeb3(): Promise<typeof import('@solana/web3.js')> {
+  try {
+    const mod = await import('@solana/web3.js');
+    return mod;
+  } catch {
+    throw new Error(
+      'Missing required dependency @solana/web3.js. ' +
+      'Install it with: npm install @solana/web3.js'
+    );
+  }
+}
+
 /**
- * Stake USDC as a researcher.
+ * Return a `Connection` using SOLANA_RPC_URL env var, falling back to
+ * the provided `rpcEndpoint` argument or devnet.
+ */
+async function getConnection(rpcEndpoint: string): Promise<import('@solana/web3.js').Connection> {
+  const { Connection, clusterApiUrl } = await requireWeb3();
+  const url = process.env.SOLANA_RPC_URL || rpcEndpoint || clusterApiUrl('devnet');
+  return new Connection(url, 'confirmed');
+}
+
+/**
+ * Compute an 8-byte Anchor instruction discriminator.
+ * Anchor derives it as the first 8 bytes of sha256("global:<instructionName>").
+ */
+function anchorDiscriminator(instructionName: string): Buffer {
+  const hash = createHash('sha256').update(`global:${instructionName}`).digest();
+  return hash.subarray(0, 8) as Buffer;
+}
+
+/**
+ * Retry an async operation with exponential backoff.
+ *
+ * @param fn        - async factory; receives the attempt index (0-based)
+ * @param maxTries  - total attempts before throwing the last error
+ * @param baseMs    - initial delay in milliseconds (doubles each retry)
+ */
+async function withRetry<T>(
+  fn: (attempt: number) => Promise<T>,
+  maxTries = 3,
+  baseMs = 500,
+): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxTries; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxTries - 1) {
+        const delay = baseMs * 2 ** attempt;
+        await new Promise(res => setTimeout(res, delay));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Stake USDC as a researcher by calling the registry program's
+ * `register_researcher` instruction.
+ *
+ * Instruction layout (Anchor):
+ *   [8-byte discriminator] [u64 amount_lamports]
+ *
+ * @param wallet          - loaded wallet used for signing
+ * @param amount          - amount in lamports (or token-base-units)
+ * @param vaultProgramId  - base58 program ID of the registry/vault program
+ * @param rpcEndpoint     - Solana RPC URL; falls back to SOLANA_RPC_URL env var
  */
 export async function stakeAsResearcher(
   wallet: Wallet,
   amount: number,
-  vaultProgramId: string
+  vaultProgramId: string,
+  rpcEndpoint = 'https://api.devnet.solana.com',
 ): Promise<{ txId: string; shares: number }> {
-  // In production:
-  // 1. Build deposit instruction
-  // 2. Sign and send transaction
-  // 3. Return tx ID and shares received
-  
-  return {
-    txId: 'placeholder-tx',
-    shares: amount,
-  };
+  const { PublicKey, Transaction, TransactionInstruction } = await requireWeb3();
+
+  const connection = await getConnection(rpcEndpoint);
+  const walletPubkey = new PublicKey(wallet.publicKey);
+  const programPubkey = new PublicKey(vaultProgramId);
+
+  // Build data: 8-byte discriminator + u64 amount (little-endian)
+  const disc = anchorDiscriminator('register_researcher');
+  const amountBuf = Buffer.alloc(8);
+  amountBuf.writeBigUInt64LE(BigInt(amount), 0);
+  const data = Buffer.concat([disc, amountBuf]);
+
+  const instruction = new TransactionInstruction({
+    programId: programPubkey,
+    keys: [{ pubkey: walletPubkey, isSigner: true, isWritable: true }],
+    data,
+  });
+
+  const txId = await withRetry(async () => {
+    const { blockhash } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ recentBlockhash: blockhash, feePayer: walletPubkey });
+    tx.add(instruction);
+
+    const msgBytes = tx.serializeMessage();
+    const signatureBytes = await wallet.sign(msgBytes);
+    tx.addSignature(walletPubkey, Buffer.from(signatureBytes));
+
+    if (!tx.verifySignatures()) {
+      throw new Error('Transaction signature verification failed');
+    }
+
+    const rawTx = tx.serialize();
+    const sig = await connection.sendRawTransaction(rawTx, {
+      skipPreflight: false,
+      preflightCommitment: 'confirmed',
+    });
+    await connection.confirmTransaction(sig, 'confirmed');
+    return sig;
+  });
+
+  return { txId, shares: amount };
 }
 
 /**
- * Stake USDC as a compute provider.
+ * Stake USDC as a compute provider by calling the registry program's
+ * `register_compute` instruction.
+ *
+ * Instruction layout (Anchor):
+ *   [8-byte discriminator] [u64 amount_lamports]
+ *
+ * @param wallet              - loaded wallet used for signing
+ * @param amount              - amount in lamports (or token-base-units)
+ * @param registryProgramId   - base58 program ID of the registry program
+ * @param rpcEndpoint         - Solana RPC URL; falls back to SOLANA_RPC_URL env var
  */
 export async function stakeAsCompute(
   wallet: Wallet,
   amount: number,
-  registryProgramId: string
+  registryProgramId: string,
+  rpcEndpoint = 'https://api.devnet.solana.com',
 ): Promise<{ txId: string }> {
-  // In production:
-  // 1. Build stake instruction
-  // 2. Sign and send transaction
-  
-  return {
-    txId: 'placeholder-tx',
-  };
+  const { PublicKey, Transaction, TransactionInstruction } = await requireWeb3();
+
+  const connection = await getConnection(rpcEndpoint);
+  const walletPubkey = new PublicKey(wallet.publicKey);
+  const programPubkey = new PublicKey(registryProgramId);
+
+  const disc = anchorDiscriminator('register_compute');
+  const amountBuf = Buffer.alloc(8);
+  amountBuf.writeBigUInt64LE(BigInt(amount), 0);
+  const data = Buffer.concat([disc, amountBuf]);
+
+  const instruction = new TransactionInstruction({
+    programId: programPubkey,
+    keys: [{ pubkey: walletPubkey, isSigner: true, isWritable: true }],
+    data,
+  });
+
+  const txId = await withRetry(async () => {
+    const { blockhash } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ recentBlockhash: blockhash, feePayer: walletPubkey });
+    tx.add(instruction);
+
+    const msgBytes = tx.serializeMessage();
+    const signatureBytes = await wallet.sign(msgBytes);
+    tx.addSignature(walletPubkey, Buffer.from(signatureBytes));
+
+    if (!tx.verifySignatures()) {
+      throw new Error('Transaction signature verification failed');
+    }
+
+    const rawTx = tx.serialize();
+    const sig = await connection.sendRawTransaction(rawTx, {
+      skipPreflight: false,
+      preflightCommitment: 'confirmed',
+    });
+    await connection.confirmTransaction(sig, 'confirmed');
+    return sig;
+  });
+
+  return { txId };
 }
 
 /**
- * Claim rewards from the reward distributor.
+ * Claim rewards from the reward distributor by calling the rewards program's
+ * `claim` instruction.
+ *
+ * Instruction layout (Anchor):
+ *   [8-byte discriminator]   (no additional arguments — program derives amount)
+ *
+ * The actual lamport amount credited is read back from the transaction logs.
+ * The rewards program is expected to emit a log line matching
+ * `claim_amount:<lamports>`.
+ *
+ * @param wallet            - loaded wallet used for signing
+ * @param rewardsProgramId  - base58 program ID of the rewards program
+ * @param rpcEndpoint       - Solana RPC URL; falls back to SOLANA_RPC_URL env var
  */
 export async function claimRewards(
   wallet: Wallet,
-  rewardsProgramId: string
+  rewardsProgramId: string,
+  rpcEndpoint = 'https://api.devnet.solana.com',
 ): Promise<{ txId: string; amount: number }> {
-  // In production:
-  // 1. Check claimable rewards
-  // 2. Build claim instruction
-  // 3. Sign and send transaction
-  
-  return {
-    txId: 'placeholder-tx',
-    amount: 0,
-  };
-}
+  const { PublicKey, Transaction, TransactionInstruction } = await requireWeb3();
 
+  const connection = await getConnection(rpcEndpoint);
+  const walletPubkey = new PublicKey(wallet.publicKey);
+  const programPubkey = new PublicKey(rewardsProgramId);
+
+  const disc = anchorDiscriminator('claim');
+  const instruction = new TransactionInstruction({
+    programId: programPubkey,
+    keys: [{ pubkey: walletPubkey, isSigner: true, isWritable: true }],
+    data: disc,
+  });
+
+  const txId = await withRetry(async () => {
+    const { blockhash } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ recentBlockhash: blockhash, feePayer: walletPubkey });
+    tx.add(instruction);
+
+    const msgBytes = tx.serializeMessage();
+    const signatureBytes = await wallet.sign(msgBytes);
+    tx.addSignature(walletPubkey, Buffer.from(signatureBytes));
+
+    if (!tx.verifySignatures()) {
+      throw new Error('Transaction signature verification failed');
+    }
+
+    const rawTx = tx.serialize();
+    const sig = await connection.sendRawTransaction(rawTx, {
+      skipPreflight: false,
+      preflightCommitment: 'confirmed',
+    });
+    await connection.confirmTransaction(sig, 'confirmed');
+    return sig;
+  });
+
+  // Attempt to parse the credited amount from the on-chain transaction logs.
+  let claimedAmount = 0;
+  try {
+    const txInfo = await connection.getTransaction(txId, { commitment: 'confirmed' });
+    if (txInfo?.meta?.logMessages) {
+      for (const line of txInfo.meta.logMessages) {
+        const match = line.match(/claim_amount:(\d+)/);
+        if (match) {
+          claimedAmount = parseInt(match[1], 10);
+          break;
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: return 0 if log parsing fails.
+  }
+
+  return { txId, amount: claimedAmount };
+}

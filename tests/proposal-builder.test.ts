@@ -4,7 +4,7 @@
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { ProposalBuilder, ProposalBuilderConfig } from '../src/researcher/proposal-builder';
-import { SlotSchema } from '@inkwell-finance/protocol';
+import { SlotSchema } from '@inkwell-finance/behemoth-protocol';
 
 describe('ProposalBuilder', () => {
   let builder: ProposalBuilder;

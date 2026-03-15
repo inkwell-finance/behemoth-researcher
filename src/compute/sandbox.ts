@@ -3,8 +3,8 @@
  * Uses Deno with restricted permissions.
  */
 
-import { BacktestJob, BacktestResult } from '@inkwell-finance/protocol';
-import { mkdir, writeFile, readFile, rm, access, constants } from 'node:fs/promises';
+import { BacktestJob, BacktestResult } from '@inkwell-finance/behemoth-protocol';
+import { mkdir, writeFile, readFile, rm, access, constants, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -23,6 +23,7 @@ export interface SandboxResult {
   memoryUsedMb: number;
   cpuTimeMs: number;
   wallTimeMs: number;
+  childPid?: number;
 }
 
 /**
@@ -54,7 +55,7 @@ export async function runInSandbox(
     );
 
     // 4. Run Deno subprocess with strict permissions
-    const { result: rawResult, cpuTimeMs, memoryUsedMb } = await runDenoSandbox(
+    const { result: rawResult, cpuTimeMs, memoryUsedMb, childPid } = await runDenoSandbox(
       job,
       jobDir,
       config,
@@ -73,6 +74,7 @@ export async function runInSandbox(
       sharpe: rawResult.sharpe ?? 0,
       maxDrawdown: rawResult.maxDrawdown ?? 0,
       trades: rawResult.trades ?? 0,
+      winRate: rawResult.winRate ?? 0,
       hash,
     };
 
@@ -82,6 +84,7 @@ export async function runInSandbox(
       memoryUsedMb,
       cpuTimeMs,
       wallTimeMs: Date.now() - startTime,
+      childPid,
     };
   } catch (error) {
     return {
@@ -104,45 +107,64 @@ export async function runInSandbox(
  * - No network access (--allow-net is NOT passed)
  * - No environment access
  * - Read access only to job directory
- * - Write access only to output file
+ * - Write access only to output file (with symlink verification)
  * - Timeout enforcement via AbortController
+ * - Memory limits via V8 flags
  */
 async function runDenoSandbox(
   _job: BacktestJob,
   jobDir: string,
   config: SandboxConfig,
-): Promise<{ result: Record<string, number>; cpuTimeMs: number; memoryUsedMb: number }> {
+): Promise<{ result: Record<string, number>; cpuTimeMs: number; memoryUsedMb: number; childPid?: number }> {
   const outputPath = join(jobDir, 'output.json');
+
+  // Pre-create empty output file to prevent symlink TOCTOU
+  await writeFile(outputPath, '');
+  const resolvedBefore = await realpath(outputPath);
+
+  // Resolve symlinks to prevent symlink attacks
+  const resolvedJobDir = await realpath(jobDir);
+
+  // Verify output path is within job directory
+  if (!resolvedBefore.startsWith(resolvedJobDir)) {
+    throw new Error('Output path escapes job directory (symlink attack detected)');
+  }
 
   // Deno permissions — strict sandboxing
   const args = [
     'run',
-    `--allow-read=${jobDir}`,
-    `--allow-write=${outputPath}`,
+    `--allow-read=${resolvedJobDir}`,
+    `--allow-write=${resolvedBefore}`,
     '--no-prompt',
     '--no-remote',
-    `--v8-flags=--max-old-space-size=${config.maxMemoryMb}`,
-    join(jobDir, 'backtest-runner.ts'),
+    `--v8-flags=--max-heap-size=512`,
+    join(resolvedJobDir, 'backtest-runner.ts'),
   ];
 
   const cpuStart = Date.now();
 
   return new Promise((resolve, reject) => {
     const child = spawn('deno', args, {
-      cwd: jobDir,
+      cwd: resolvedJobDir,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {}, // Empty env — no environment access
     });
 
+    const childPid = child.pid;
     let stdout = '';
     let stderr = '';
+    const MAX_OUTPUT_SIZE = 1024 * 1024;
 
     child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString();
+      if (stdout.length < MAX_OUTPUT_SIZE) {
+        stdout += chunk.toString().slice(0, MAX_OUTPUT_SIZE - stdout.length);
+      }
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString();
+      if (stderr.length < MAX_OUTPUT_SIZE) {
+        stderr += chunk.toString().slice(0, MAX_OUTPUT_SIZE - stderr.length);
+      }
     });
 
     // Timeout enforcement
@@ -161,16 +183,39 @@ async function runDenoSandbox(
       }
 
       try {
-        const outputJson = await readFile(outputPath, 'utf-8');
+        // Verify symlink wasn't changed during execution (TOCTOU check)
+        const resolvedAfter = await realpath(outputPath);
+        if (resolvedBefore !== resolvedAfter) {
+          throw new Error('Output path changed during execution — possible symlink attack');
+        }
+
+        const outputJson = await readFile(resolvedBefore, 'utf-8');
         const result = JSON.parse(outputJson) as Record<string, number>;
 
-        // Estimate memory from V8 heap (best-effort)
-        const memMatch = stderr.match(/heap_used:\s*(\d+)/);
-        const memoryUsedMb = memMatch
-          ? parseInt(memMatch[1], 10) / (1024 * 1024)
-          : 0;
+        // Validate output shape before returning
+        if (
+          typeof result.score !== 'number' || !isFinite(result.score) ||
+          typeof result.sharpe !== 'number' || !isFinite(result.sharpe) ||
+          typeof result.maxDrawdown !== 'number' || !isFinite(result.maxDrawdown) ||
+          typeof result.trades !== 'number' || !isFinite(result.trades)
+        ) {
+          throw new Error('Invalid backtest result: metrics are not finite numbers');
+        }
 
-        resolve({ result, cpuTimeMs, memoryUsedMb });
+        if (!Number.isFinite(result.winRate) || result.winRate < 0 || result.winRate > 1) {
+          throw new Error('Invalid winRate in sandbox output');
+        }
+
+        // NOTE: VmRSS cannot be read here because /proc/{pid}/status is gone once the
+        // process has exited — this `close` callback fires after exit. Deno subprocesses
+        // do not expose a memory API, so we always get 0. A production implementation
+        // would need to sample /proc/{pid}/status periodically during execution or use
+        // cgroup memory.peak instead.
+        const statusContent = await readFile(`/proc/${childPid}/status`, 'utf8').catch(() => '');
+        const vmRss = statusContent.match(/VmRSS:\s+(\d+)\s+kB/);
+        const memoryUsedMb = vmRss ? parseInt(vmRss[1]) / 1024 : 0; // Will be 0; see NOTE above
+
+        resolve({ result, cpuTimeMs, memoryUsedMb, childPid });
       } catch (err) {
         reject(new Error(`Failed to read sandbox output: ${err instanceof Error ? err.message : String(err)}`));
       }
@@ -268,6 +313,7 @@ const output = {
   sharpe: Math.round(sharpe * 10000) / 10000,
   maxDrawdown: Math.round(maxDrawdown * 10000) / 10000,
   trades,
+  winRate: Math.round(winRate * 10000) / 10000,
 };
 
 Deno.writeTextFileSync('./output.json', JSON.stringify(output));

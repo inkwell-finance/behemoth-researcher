@@ -57,16 +57,19 @@ export type {
   BacktestResult,
   ValidationResult,
   ProposalResult,
-} from '@inkwell-finance/protocol';
+} from '@inkwell-finance/behemoth-protocol';
 
 // ============================================================================
 // Server Entrypoint - Only runs when executed directly (not imported)
 // ============================================================================
 
 import { createP2PNode, P2PNode } from './node/p2p';
-import { P2P_TOPICS, BacktestJob } from '@inkwell-finance/protocol';
+import { P2P_TOPICS, BacktestJob } from '@inkwell-finance/behemoth-protocol';
 import { JobHandler } from './compute/job-handler';
 import { loadWallet, type Wallet } from './wallet/solana';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import logger from './shared/logger.js';
 
 // Check if running as main module (Node.js doesn't have import.meta.main)
 const isMainModule = process.argv[1]?.endsWith('index.js') || process.argv[1]?.endsWith('index.ts');
@@ -78,10 +81,7 @@ if (isMainModule) {
   const coordinatorMultiaddr = process.env.COORDINATOR_MULTIADDR || '/dns4/coordinator/tcp/4001';
   const libp2pAddresses = process.env.LIBP2P_LISTEN_ADDRESSES || '/ip4/0.0.0.0/tcp/4002';
 
-  console.log(`[Researcher] Starting behemoth-researcher...`);
-  console.log(`[Researcher] HTTP port: ${httpPort}`);
-  console.log(`[Researcher] Coordinator URL: ${coordinatorUrl}`);
-  console.log(`[Researcher] P2P enabled: ${p2pEnabled}`);
+  logger.info({ httpPort, coordinatorUrl, p2pEnabled }, 'Starting behemoth-researcher');
 
   // P2P node (may be null if disabled or failed to init)
   let p2pNode: P2PNode | null = null;
@@ -94,20 +94,28 @@ if (isMainModule) {
    */
   async function getCoordinatorMultiaddrWithPeerId(): Promise<string | null> {
     try {
-      const response = await fetch(`${coordinatorUrl}/api/p2p/status`);
-      if (!response.ok) {
-        console.warn(`[Researcher] Failed to fetch coordinator P2P status: ${response.status}`);
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5_000);
+      try {
+        const response = await fetch(`${coordinatorUrl}/api/p2p/status`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          logger.warn({ status: response.status }, 'Failed to fetch coordinator P2P status');
+          return null;
+        }
+        const data = await response.json() as { peerId?: string };
+        if (data.peerId) {
+          // Append the peer ID to the multiaddr
+          return `${coordinatorMultiaddr}/p2p/${data.peerId}`;
+        }
+        logger.warn('Coordinator P2P status has no peerId');
         return null;
+      } finally {
+        clearTimeout(timeoutId);
       }
-      const data = await response.json() as { peerId?: string };
-      if (data.peerId) {
-        // Append the peer ID to the multiaddr
-        return `${coordinatorMultiaddr}/p2p/${data.peerId}`;
-      }
-      console.warn(`[Researcher] Coordinator P2P status has no peerId`);
-      return null;
     } catch (e) {
-      console.warn(`[Researcher] Failed to fetch coordinator P2P status:`, e);
+      logger.warn({ err: e }, 'Failed to fetch coordinator P2P status');
       return null;
     }
   }
@@ -121,25 +129,28 @@ if (isMainModule) {
         const bootstrapPeers = fullMultiaddr ? [fullMultiaddr] : [];
 
         if (fullMultiaddr) {
-          console.log(`[Researcher] Coordinator multiaddr with peer ID: ${fullMultiaddr}`);
+          logger.info({ fullMultiaddr }, 'Coordinator multiaddr with peer ID');
         } else {
-          console.warn(`[Researcher] Could not get coordinator peer ID, P2P will start without bootstrap`);
+          logger.warn('Could not get coordinator peer ID, P2P will start without bootstrap');
         }
+
+        // Initialize wallet before P2P so it can be used for message signing
+        wallet = await loadWallet({
+          rpcEndpoint: process.env.SOLANA_RPC_URL || 'https://api.devnet.solana.com',
+        });
+        logger.info({ publicKey: wallet.publicKey }, 'Wallet loaded');
 
         p2pNode = await createP2PNode({
           listenAddresses: libp2pAddresses.split(','),
           bootstrapPeers,
+          wallet,
         });
         await p2pNode.start();
-        console.log(`[Researcher] P2P node started with peer ID: ${p2pNode.peerId}`);
-
-        // Initialize wallet for signing results
-        wallet = await loadWallet({
-          rpcEndpoint: process.env.SOLANA_RPC_URL || 'https://api.devnet.solana.com',
-        });
-        console.log(`[Researcher] Wallet loaded: ${wallet.publicKey}`);
+        logger.info({ peerId: p2pNode.peerId }, 'P2P node started');
 
         // Initialize job handler
+        // Use randomUUID for temp directory to prevent symlink attacks
+        const sandboxTempDir = process.env.SANDBOX_TEMP_DIR || join('/tmp', `behemoth-sandbox-${randomUUID()}`);
         jobHandler = new JobHandler(
           {
             maxConcurrentJobs: parseInt(process.env.MAX_CONCURRENT_JOBS || '3', 10),
@@ -147,45 +158,46 @@ if (isMainModule) {
               maxMemoryMb: 512,
               maxCpuMs: 60000,
               timeoutMs: 300000,
-              tempDir: process.env.SANDBOX_TEMP_DIR || '/tmp/behemoth-sandbox',
+              tempDir: sandboxTempDir,
             },
           },
           p2pNode,
           wallet,
         );
-        console.log(`[Researcher] Job handler initialized`);
+        logger.info('Job handler initialized');
 
         // Subscribe to job assignments
         p2pNode.subscribe(P2P_TOPICS.JOBS, async (msg, peerId) => {
-          console.log(`[Researcher] Received message on JOBS topic from ${peerId}`);
+          logger.info({ peerId }, 'Received message on JOBS topic');
           try {
-            const message = msg as { type: string; job?: BacktestJob; assignments?: unknown[] };
+            const message = msg as { type: string; job?: BacktestJob; assignments?: unknown[]; traceId?: string };
 
             if (message.type === 'backtest_job' && message.job) {
-              console.log(`[Researcher] Received backtest job ${message.job.jobId}`);
+              const traceId = message.traceId ?? randomUUID();
+              logger.info({ jobId: message.job.jobId, traceId }, 'Received backtest job');
               if (jobHandler && jobHandler.canAcceptJob()) {
-                await jobHandler.handleJob(message.job);
+                await jobHandler.handleJob(message.job, traceId);
               } else {
-                console.log(`[Researcher] Cannot accept job - at capacity or handler not ready`);
+                logger.info('Cannot accept job - at capacity or handler not ready');
               }
             } else if (message.type === 'job_assignments') {
-              console.log(`[Researcher] Received job assignments: ${JSON.stringify(message.assignments)}`);
+              logger.info({ assignments: message.assignments }, 'Received job assignments');
               // Job assignments are informational - the actual job details come separately
             }
           } catch (e) {
-            console.error(`[Researcher] Error handling job message:`, e);
+            logger.error({ err: e }, 'Error handling job message');
           }
         });
-        console.log(`[Researcher] Subscribed to ${P2P_TOPICS.JOBS} topic`);
+        logger.info({ topic: P2P_TOPICS.JOBS }, 'Subscribed to topic');
 
         // Subscribe to announcements
         p2pNode.subscribe(P2P_TOPICS.ANNOUNCEMENTS, (msg, peerId) => {
-          console.log(`[Researcher] Received announcement from ${peerId}:`, msg);
+          logger.info({ peerId, msg }, 'Received announcement');
         });
-        console.log(`[Researcher] Subscribed to ${P2P_TOPICS.ANNOUNCEMENTS} topic`);
+        logger.info({ topic: P2P_TOPICS.ANNOUNCEMENTS }, 'Subscribed to topic');
 
       } catch (e) {
-        console.warn(`[Researcher] P2P failed to start (non-fatal):`, e);
+        logger.warn({ err: e }, 'P2P failed to start (non-fatal)');
       }
     })();
   }
@@ -249,8 +261,47 @@ if (isMainModule) {
   });
 
   server.listen(httpPort, () => {
-    console.log(`[Researcher] HTTP server listening on port ${httpPort}`);
-    console.log(`[Researcher] Ready to accept connections`);
+    logger.info({ httpPort }, 'HTTP server listening, ready to accept connections');
   });
+
+  // ============================================================================
+  // Graceful Shutdown
+  // ============================================================================
+  const shutdown = async (signal: string) => {
+    logger.info({ signal }, 'Received signal, shutting down gracefully');
+
+    // Step 1: Kill active Deno sandbox child processes and wait for in-flight jobs
+    if (jobHandler) {
+      await jobHandler.shutdown();
+    }
+
+    // Step 2: Stop P2P node
+    if (p2pNode) {
+      try {
+        await p2pNode.stop();
+        logger.info('P2P node stopped');
+      } catch (err) {
+        logger.error({ err }, 'Error stopping P2P node');
+      }
+    }
+
+    // Step 3: Close HTTP server
+    await new Promise<void>((resolve) => {
+      server.close((err) => {
+        if (err) {
+          logger.error({ err }, 'Error closing HTTP server');
+        } else {
+          logger.info('HTTP server closed');
+        }
+        resolve();
+      });
+    });
+
+    logger.info('Shutdown complete');
+    process.exit(0);
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
