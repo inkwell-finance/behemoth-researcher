@@ -198,8 +198,10 @@ export async function loadWallet(config: WalletConfig): Promise<Wallet> {
     },
 
     async getBalance(): Promise<number> {
-      // Production: query Solana RPC for SOL/USDC balance.
-      return 0;
+      const { PublicKey } = await requireWeb3();
+      const connection = await getConnection(config.rpcEndpoint);
+      const balance = await connection.getBalance(new PublicKey(capturedKp.publicKeyBase58));
+      return balance;
     },
 
     getSeed(): Uint8Array {
@@ -328,6 +330,29 @@ async function getConnection(rpcEndpoint: string): Promise<import('@solana/web3.
   return new Connection(url, 'confirmed');
 }
 
+// Well-known program IDs (Solana system/token programs)
+const TOKEN_PROGRAM_ID_BASE58 = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+const SYSTEM_PROGRAM_ID_BASE58 = '11111111111111111111111111111111';
+
+/**
+ * Derive the Associated Token Account (ATA) address for a given wallet and mint.
+ * ATA PDA: seeds = [walletPubkey, TOKEN_PROGRAM_ID, mintPubkey],
+ * program = ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJe8bXh
+ */
+function deriveAta(
+  PublicKey: typeof import('@solana/web3.js').PublicKey,
+  walletPubkey: import('@solana/web3.js').PublicKey,
+  mintPubkey: import('@solana/web3.js').PublicKey,
+): import('@solana/web3.js').PublicKey {
+  const ATA_PROGRAM_ID = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJe8bXh');
+  const tokenProgramId = new PublicKey(TOKEN_PROGRAM_ID_BASE58);
+  const [ata] = PublicKey.findProgramAddressSync(
+    [walletPubkey.toBuffer(), tokenProgramId.toBuffer(), mintPubkey.toBuffer()],
+    ATA_PROGRAM_ID,
+  );
+  return ata;
+}
+
 /**
  * Compute an 8-byte Anchor instruction discriminator.
  * Anchor derives it as the first 8 bytes of sha256("global:<instructionName>").
@@ -364,29 +389,111 @@ async function withRetry<T>(
   throw lastErr;
 }
 
+export interface StakeAsResearcherConfig {
+  /** Base58 program ID of the registry program. Defaults to REGISTRY_PROGRAM_ID env var. */
+  registryProgramId?: string;
+  /** Base58 USDC mint address. Defaults to USDC_MINT env var. */
+  usdcMint?: string;
+  /**
+   * Base58 address of the registry's own USDC token account (the vault that holds staked funds).
+   * If omitted, it is derived as the ATA of the registry PDA for the USDC mint.
+   */
+  registryUsdcAccount?: string;
+  /** Solana RPC URL. Falls back to SOLANA_RPC_URL env var then devnet. */
+  rpcEndpoint?: string;
+}
+
+export interface StakeAsComputeConfig {
+  /** Base58 program ID of the registry program. Defaults to REGISTRY_PROGRAM_ID env var. */
+  registryProgramId?: string;
+  /** Base58 USDC mint address. Defaults to USDC_MINT env var. */
+  usdcMint?: string;
+  /**
+   * Base58 address of the registry's own USDC token account.
+   * If omitted, it is derived as the ATA of the registry PDA for the USDC mint.
+   */
+  registryUsdcAccount?: string;
+  /** Solana RPC URL. Falls back to SOLANA_RPC_URL env var then devnet. */
+  rpcEndpoint?: string;
+}
+
+export interface ClaimRewardsConfig {
+  /** Base58 program ID of the rewards program. Defaults to REWARDS_PROGRAM_ID env var. */
+  rewardsProgramId?: string;
+  /** Base58 USDC mint address. Defaults to USDC_MINT env var. */
+  usdcMint?: string;
+  /**
+   * Base58 address of the rewards distributor's USDC token account (the vault).
+   * If omitted, it is derived as the ATA of the distributor PDA for the USDC mint.
+   */
+  rewardsUsdcAccount?: string;
+  /** Epoch number to claim rewards for. */
+  epoch: number;
+  /** Solana RPC URL. Falls back to SOLANA_RPC_URL env var then devnet. */
+  rpcEndpoint?: string;
+}
+
 /**
  * Stake USDC as a researcher by calling the registry program's
  * `register_researcher` instruction.
  *
  * Instruction layout (Anchor):
- *   [8-byte discriminator] [u64 amount_lamports]
+ *   [8-byte discriminator] [u64 amount (little-endian)]
  *
- * @param wallet          - loaded wallet used for signing
- * @param amount          - amount in lamports (or token-base-units)
- * @param vaultProgramId  - base58 program ID of the registry/vault program
- * @param rpcEndpoint     - Solana RPC URL; falls back to SOLANA_RPC_URL env var
+ * Accounts (in order, matching RegisterResearcher context):
+ *   0. registry          PDA [b"registry"]                    — not signer, not writable
+ *   1. researcher        PDA [b"researcher", user]            — not signer, writable (init)
+ *   2. user_usdc         user's USDC ATA                      — not signer, writable
+ *   3. registry_usdc     registry's USDC token account        — not signer, writable
+ *   4. user              wallet                               — signer, writable
+ *   5. token_program     SPL Token program                    — not signer, not writable
+ *   6. system_program    System program                       — not signer, not writable
+ *
+ * @param wallet  - loaded wallet used for signing
+ * @param amount  - stake amount in USDC base units (6 decimals)
+ * @param cfg     - program IDs, mint, and optional overrides
  */
 export async function stakeAsResearcher(
   wallet: Wallet,
   amount: number,
-  vaultProgramId: string,
-  rpcEndpoint = 'https://api.devnet.solana.com',
+  cfg: StakeAsResearcherConfig = {},
 ): Promise<{ txId: string; shares: number }> {
   const { PublicKey, Transaction, TransactionInstruction } = await requireWeb3();
 
+  const registryProgramIdStr =
+    cfg.registryProgramId ?? process.env.REGISTRY_PROGRAM_ID ?? '8Acg5Y5zFtKygggztnmUFx7Hu5UinkvVxqwezpyAzAkV';
+  const usdcMintStr =
+    cfg.usdcMint ?? process.env.USDC_MINT;
+  if (!usdcMintStr) throw new Error('stakeAsResearcher: usdcMint must be provided via cfg.usdcMint or USDC_MINT env var');
+
+  const rpcEndpoint = cfg.rpcEndpoint ?? 'https://api.devnet.solana.com';
   const connection = await getConnection(rpcEndpoint);
+
   const walletPubkey = new PublicKey(wallet.publicKey);
-  const programPubkey = new PublicKey(vaultProgramId);
+  const registryProgramId = new PublicKey(registryProgramIdStr);
+  const usdcMint = new PublicKey(usdcMintStr);
+  const tokenProgramId = new PublicKey(TOKEN_PROGRAM_ID_BASE58);
+  const systemProgramId = new PublicKey(SYSTEM_PROGRAM_ID_BASE58);
+
+  // Derive registry PDA: seeds = [b"registry"]
+  const [registryPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from('registry')],
+    registryProgramId,
+  );
+
+  // Derive researcher PDA: seeds = [b"researcher", user]
+  const [researcherPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from('researcher'), walletPubkey.toBuffer()],
+    registryProgramId,
+  );
+
+  // User's USDC ATA
+  const userUsdcAta = deriveAta(PublicKey, walletPubkey, usdcMint);
+
+  // Registry's USDC token account — caller-supplied or derived as registry PDA's ATA
+  const registryUsdcPubkey = cfg.registryUsdcAccount
+    ? new PublicKey(cfg.registryUsdcAccount)
+    : deriveAta(PublicKey, registryPda, usdcMint);
 
   // Build data: 8-byte discriminator + u64 amount (little-endian)
   const disc = anchorDiscriminator('register_researcher');
@@ -395,8 +502,16 @@ export async function stakeAsResearcher(
   const data = Buffer.concat([disc, amountBuf]);
 
   const instruction = new TransactionInstruction({
-    programId: programPubkey,
-    keys: [{ pubkey: walletPubkey, isSigner: true, isWritable: true }],
+    programId: registryProgramId,
+    keys: [
+      { pubkey: registryPda,        isSigner: false, isWritable: false },
+      { pubkey: researcherPda,      isSigner: false, isWritable: true  },
+      { pubkey: userUsdcAta,        isSigner: false, isWritable: true  },
+      { pubkey: registryUsdcPubkey, isSigner: false, isWritable: true  },
+      { pubkey: walletPubkey,       isSigner: true,  isWritable: true  },
+      { pubkey: tokenProgramId,     isSigner: false, isWritable: false },
+      { pubkey: systemProgramId,    isSigner: false, isWritable: false },
+    ],
     data,
   });
 
@@ -430,24 +545,62 @@ export async function stakeAsResearcher(
  * `register_compute` instruction.
  *
  * Instruction layout (Anchor):
- *   [8-byte discriminator] [u64 amount_lamports]
+ *   [8-byte discriminator] [u64 amount (little-endian)]
  *
- * @param wallet              - loaded wallet used for signing
- * @param amount              - amount in lamports (or token-base-units)
- * @param registryProgramId   - base58 program ID of the registry program
- * @param rpcEndpoint         - Solana RPC URL; falls back to SOLANA_RPC_URL env var
+ * Accounts (in order, matching RegisterCompute context):
+ *   0. registry          PDA [b"registry"]                    — not signer, not writable
+ *   1. compute_node      PDA [b"compute", user]               — not signer, writable (init)
+ *   2. user_usdc         user's USDC ATA                      — not signer, writable
+ *   3. registry_usdc     registry's USDC token account        — not signer, writable
+ *   4. user              wallet                               — signer, writable
+ *   5. token_program     SPL Token program                    — not signer, not writable
+ *   6. system_program    System program                       — not signer, not writable
+ *
+ * @param wallet  - loaded wallet used for signing
+ * @param amount  - stake amount in USDC base units (6 decimals)
+ * @param cfg     - program IDs, mint, and optional overrides
  */
 export async function stakeAsCompute(
   wallet: Wallet,
   amount: number,
-  registryProgramId: string,
-  rpcEndpoint = 'https://api.devnet.solana.com',
+  cfg: StakeAsComputeConfig = {},
 ): Promise<{ txId: string }> {
   const { PublicKey, Transaction, TransactionInstruction } = await requireWeb3();
 
+  const registryProgramIdStr =
+    cfg.registryProgramId ?? process.env.REGISTRY_PROGRAM_ID ?? '8Acg5Y5zFtKygggztnmUFx7Hu5UinkvVxqwezpyAzAkV';
+  const usdcMintStr =
+    cfg.usdcMint ?? process.env.USDC_MINT;
+  if (!usdcMintStr) throw new Error('stakeAsCompute: usdcMint must be provided via cfg.usdcMint or USDC_MINT env var');
+
+  const rpcEndpoint = cfg.rpcEndpoint ?? 'https://api.devnet.solana.com';
   const connection = await getConnection(rpcEndpoint);
+
   const walletPubkey = new PublicKey(wallet.publicKey);
-  const programPubkey = new PublicKey(registryProgramId);
+  const registryProgramId = new PublicKey(registryProgramIdStr);
+  const usdcMint = new PublicKey(usdcMintStr);
+  const tokenProgramId = new PublicKey(TOKEN_PROGRAM_ID_BASE58);
+  const systemProgramId = new PublicKey(SYSTEM_PROGRAM_ID_BASE58);
+
+  // Derive registry PDA: seeds = [b"registry"]
+  const [registryPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from('registry')],
+    registryProgramId,
+  );
+
+  // Derive compute_node PDA: seeds = [b"compute", user]
+  const [computeNodePda] = PublicKey.findProgramAddressSync(
+    [Buffer.from('compute'), walletPubkey.toBuffer()],
+    registryProgramId,
+  );
+
+  // User's USDC ATA
+  const userUsdcAta = deriveAta(PublicKey, walletPubkey, usdcMint);
+
+  // Registry's USDC token account — caller-supplied or derived as registry PDA's ATA
+  const registryUsdcPubkey = cfg.registryUsdcAccount
+    ? new PublicKey(cfg.registryUsdcAccount)
+    : deriveAta(PublicKey, registryPda, usdcMint);
 
   const disc = anchorDiscriminator('register_compute');
   const amountBuf = Buffer.alloc(8);
@@ -455,8 +608,16 @@ export async function stakeAsCompute(
   const data = Buffer.concat([disc, amountBuf]);
 
   const instruction = new TransactionInstruction({
-    programId: programPubkey,
-    keys: [{ pubkey: walletPubkey, isSigner: true, isWritable: true }],
+    programId: registryProgramId,
+    keys: [
+      { pubkey: registryPda,        isSigner: false, isWritable: false },
+      { pubkey: computeNodePda,     isSigner: false, isWritable: true  },
+      { pubkey: userUsdcAta,        isSigner: false, isWritable: true  },
+      { pubkey: registryUsdcPubkey, isSigner: false, isWritable: true  },
+      { pubkey: walletPubkey,       isSigner: true,  isWritable: true  },
+      { pubkey: tokenProgramId,     isSigner: false, isWritable: false },
+      { pubkey: systemProgramId,    isSigner: false, isWritable: false },
+    ],
     data,
   });
 
@@ -490,32 +651,88 @@ export async function stakeAsCompute(
  * `claim` instruction.
  *
  * Instruction layout (Anchor):
- *   [8-byte discriminator]   (no additional arguments — program derives amount)
+ *   [8-byte discriminator] [u64 epoch (little-endian)]
  *
- * The actual lamport amount credited is read back from the transaction logs.
- * The rewards program is expected to emit a log line matching
- * `claim_amount:<lamports>`.
+ * Accounts (in order, matching Claim context):
+ *   0. distributor   PDA [b"distributor"]                             — not signer, not writable
+ *   1. epoch_data    PDA [b"epoch", epoch.to_le_bytes()]              — not signer, not writable
+ *   2. user_claim    PDA [b"claim", user, epoch.to_le_bytes()]        — not signer, writable
+ *   3. rewards_usdc  distributor's USDC vault token account           — not signer, writable
+ *   4. user_usdc     user's USDC ATA                                  — not signer, writable
+ *   5. user          wallet                                           — signer, not writable
+ *   6. token_program SPL Token program                                — not signer, not writable
  *
- * @param wallet            - loaded wallet used for signing
- * @param rewardsProgramId  - base58 program ID of the rewards program
- * @param rpcEndpoint       - Solana RPC URL; falls back to SOLANA_RPC_URL env var
+ * Requires that `calculate_share` has already been called for this user + epoch.
+ *
+ * @param wallet  - loaded wallet used for signing
+ * @param cfg     - program IDs, mint, epoch number, and optional overrides
  */
 export async function claimRewards(
   wallet: Wallet,
-  rewardsProgramId: string,
-  rpcEndpoint = 'https://api.devnet.solana.com',
+  cfg: ClaimRewardsConfig,
 ): Promise<{ txId: string; amount: number }> {
   const { PublicKey, Transaction, TransactionInstruction } = await requireWeb3();
 
-  const connection = await getConnection(rpcEndpoint);
-  const walletPubkey = new PublicKey(wallet.publicKey);
-  const programPubkey = new PublicKey(rewardsProgramId);
+  const rewardsProgramIdStr =
+    cfg.rewardsProgramId ?? process.env.REWARDS_PROGRAM_ID ?? 'EigXcDduKJeZFN2FJYphKTCbZ1PkzgYxYaN8o1iNsqry';
+  const usdcMintStr =
+    cfg.usdcMint ?? process.env.USDC_MINT;
+  if (!usdcMintStr) throw new Error('claimRewards: usdcMint must be provided via cfg.usdcMint or USDC_MINT env var');
 
+  const rpcEndpoint = cfg.rpcEndpoint ?? 'https://api.devnet.solana.com';
+  const connection = await getConnection(rpcEndpoint);
+
+  const walletPubkey = new PublicKey(wallet.publicKey);
+  const rewardsProgramId = new PublicKey(rewardsProgramIdStr);
+  const usdcMint = new PublicKey(usdcMintStr);
+  const tokenProgramId = new PublicKey(TOKEN_PROGRAM_ID_BASE58);
+
+  const epoch = cfg.epoch;
+  const epochBuf = Buffer.alloc(8);
+  epochBuf.writeBigUInt64LE(BigInt(epoch), 0);
+
+  // Derive distributor PDA: seeds = [b"distributor"]
+  const [distributorPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from('distributor')],
+    rewardsProgramId,
+  );
+
+  // Derive epoch_data PDA: seeds = [b"epoch", epoch.to_le_bytes()]
+  const [epochDataPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from('epoch'), epochBuf],
+    rewardsProgramId,
+  );
+
+  // Derive user_claim PDA: seeds = [b"claim", user, epoch.to_le_bytes()]
+  const [userClaimPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from('claim'), walletPubkey.toBuffer(), epochBuf],
+    rewardsProgramId,
+  );
+
+  // User's USDC ATA
+  const userUsdcAta = deriveAta(PublicKey, walletPubkey, usdcMint);
+
+  // Rewards distributor's USDC vault — caller-supplied or derived as distributor PDA's ATA
+  const rewardsUsdcPubkey = cfg.rewardsUsdcAccount
+    ? new PublicKey(cfg.rewardsUsdcAccount)
+    : deriveAta(PublicKey, distributorPda, usdcMint);
+
+  // Build data: 8-byte discriminator + u64 epoch (little-endian)
   const disc = anchorDiscriminator('claim');
+  const data = Buffer.concat([disc, epochBuf]);
+
   const instruction = new TransactionInstruction({
-    programId: programPubkey,
-    keys: [{ pubkey: walletPubkey, isSigner: true, isWritable: true }],
-    data: disc,
+    programId: rewardsProgramId,
+    keys: [
+      { pubkey: distributorPda,   isSigner: false, isWritable: false },
+      { pubkey: epochDataPda,     isSigner: false, isWritable: false },
+      { pubkey: userClaimPda,     isSigner: false, isWritable: true  },
+      { pubkey: rewardsUsdcPubkey, isSigner: false, isWritable: true },
+      { pubkey: userUsdcAta,      isSigner: false, isWritable: true  },
+      { pubkey: walletPubkey,     isSigner: true,  isWritable: false },
+      { pubkey: tokenProgramId,   isSigner: false, isWritable: false },
+    ],
+    data,
   });
 
   const txId = await withRetry(async () => {

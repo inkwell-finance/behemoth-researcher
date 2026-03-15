@@ -6,10 +6,11 @@
 import { Command } from 'commander';
 import { loadWallet, stakeAsResearcher, stakeAsCompute, claimRewards } from '../wallet/solana.js';
 import { createProposalBuilder, ProposalBuilder } from '../researcher/proposal-builder.js';
-import { writeFileSync, mkdirSync } from 'fs';
+import { writeFileSync, mkdirSync, existsSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 import { generateKeyPairSync } from 'crypto';
+import { spawn } from 'child_process';
 import chalk from 'chalk';
 
 const program = new Command();
@@ -60,18 +61,36 @@ walletCmd
 
 walletCmd
   .command('generate')
-  .description('Generate a new wallet')
-  .action(async () => {
+  .description('Generate a new wallet and save as Solana keypair format')
+  .option('--force', 'Overwrite existing keypair if present')
+  .action(async (options: any) => {
     try {
+      const walletPath = getWalletPath();
+
+      if (existsSync(walletPath) && !options.force) {
+        console.error(chalk.red(`✗ Keypair already exists at ${walletPath}. Use --force to overwrite.`));
+        process.exit(1);
+      }
+
       const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 
-      // Extract public key bytes and convert to base58
+      // Extract 32-byte seed from PKCS8 DER-encoded private key
+      // PKCS8 Ed25519: 16-byte OID header + 32-byte seed
+      const privkeyDer = privateKey.export({ type: 'pkcs8', format: 'der' }) as Buffer;
+      const seed = privkeyDer.slice(privkeyDer.length - 32);
+
+      // Extract 32-byte raw public key from SubjectPublicKeyInfo DER
       const pubkeyDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
       const pubkeyBytes = pubkeyDer.slice(pubkeyDer.length - 32);
 
-      // For now, just print the public key since we need a proper keypair file format
-      const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+      // Solana keypair format: 64-byte JSON array [seed(32), pubkey(32)]
+      const keypairBytes = [...seed, ...pubkeyBytes];
 
+      mkdirSync(getConfigDir(), { recursive: true });
+      writeFileSync(walletPath, JSON.stringify(keypairBytes));
+
+      // Encode public key as base58 for display
+      const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
       function encodeBase58(bytes: Uint8Array): string {
         let leadingZeros = 0;
         for (const b of bytes) {
@@ -104,7 +123,7 @@ walletCmd
 
       console.log(chalk.green('✓ Generated new keypair'));
       console.log(chalk.gray(`Public key: ${pubkeyBase58}`));
-      console.log(chalk.yellow('Note: To use this keypair, export it from Solana CLI or provide a valid keypair file'));
+      console.log(chalk.gray(`Saved to ${walletPath}`));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(chalk.red(`✗ Failed to generate wallet: ${msg}`));
@@ -242,8 +261,67 @@ program
   .option('--keypair <path>', 'Path to keypair file')
   .action(async (options: any) => {
     try {
-      console.log(chalk.yellow('Not yet available: requires interactive proposal builder and P2P submission infrastructure'));
-      process.exit(1);
+      const keypairPath = options.keypair || getWalletPath();
+      const coordinatorUrl = process.env.COORDINATOR_HTTP_URL || 'http://localhost:8081';
+      const rpcEndpoint = process.env.SOLANA_RPC_URL || 'https://api.devnet.solana.com';
+
+      if (!options.hypothesis) {
+        console.error(chalk.red('✗ --hypothesis is required'));
+        process.exit(1);
+      }
+
+      console.log(chalk.gray('Loading wallet...'));
+      const wallet = await loadWallet({ keypairPath, rpcEndpoint });
+
+      console.log(chalk.gray('Fetching slot schema from coordinator...'));
+      const builder = await createProposalBuilder({ coordinatorUrl });
+
+      // Parse slot modifications from --slot args (format: slotId=value)
+      for (const mod of options.slot || []) {
+        const eqIdx = mod.indexOf('=');
+        if (eqIdx === -1) {
+          console.error(chalk.red(`✗ Invalid slot modification format: "${mod}". Expected slotId=value`));
+          process.exit(1);
+        }
+        const slotId = mod.slice(0, eqIdx);
+        const rawValue = mod.slice(eqIdx + 1);
+        const value = parseFloat(rawValue);
+        if (isNaN(value)) {
+          console.error(chalk.red(`✗ Non-numeric value for slot ${slotId}: "${rawValue}"`));
+          process.exit(1);
+        }
+        builder.addModification(slotId, value);
+      }
+
+      builder.setHypothesis(options.hypothesis);
+      if (options.methodology) {
+        builder.setMethodology(options.methodology);
+      }
+
+      console.log(chalk.gray('Building and signing proposal...'));
+      const proposal = await builder.build(wallet.publicKey, (msg) => wallet.sign(msg));
+
+      console.log(chalk.gray(`Submitting proposal to ${coordinatorUrl}...`));
+      const res = await fetch(`${coordinatorUrl}/api/proposals/validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(proposal),
+      });
+
+      if (!res.ok) {
+        const text = await res.text();
+        console.error(chalk.red(`✗ Coordinator returned ${res.status}: ${text}`));
+        process.exit(1);
+      }
+
+      const result = await res.json() as { valid: boolean; errors?: string[] };
+      if (result.valid) {
+        console.log(chalk.green('✓ Proposal accepted'));
+        console.log(chalk.gray(`Proposal ID: ${proposal.proposalId}`));
+      } else {
+        console.error(chalk.red(`✗ Proposal rejected: ${result.errors?.join(', ')}`));
+        process.exit(1);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(chalk.red(`✗ Failed to submit proposal: ${msg}`));
@@ -262,10 +340,45 @@ const proposalsCmd = program
 proposalsCmd
   .command('list')
   .description('List your proposals')
-  .action(async () => {
+  .option('--keypair <path>', 'Path to keypair file')
+  .action(async (options: any) => {
     try {
-      console.log(chalk.yellow('Not yet available: requires proposal storage and history infrastructure'));
-      process.exit(1);
+      const keypairPath = options.keypair || getWalletPath();
+      const coordinatorUrl = process.env.COORDINATOR_HTTP_URL || 'http://localhost:8081';
+      const rpcEndpoint = process.env.SOLANA_RPC_URL || 'https://api.devnet.solana.com';
+
+      const wallet = await loadWallet({ keypairPath, rpcEndpoint });
+
+      console.log(chalk.gray(`Fetching proposals for ${wallet.publicKey}...`));
+
+      // Endpoint: GET /api/proposals?researcher=<pubkey>
+      const res = await fetch(`${coordinatorUrl}/api/proposals?researcher=${encodeURIComponent(wallet.publicKey)}`);
+
+      if (res.status === 404) {
+        console.log(chalk.yellow('Note: The coordinator does not yet implement GET /api/proposals. This endpoint is needed to list proposals.'));
+        process.exit(1);
+      }
+
+      if (!res.ok) {
+        const text = await res.text();
+        console.error(chalk.red(`✗ Coordinator returned ${res.status}: ${text}`));
+        process.exit(1);
+      }
+
+      const proposals = await res.json() as any[];
+
+      if (!proposals || proposals.length === 0) {
+        console.log(chalk.gray('No proposals found.'));
+        return;
+      }
+
+      console.log(chalk.green(`\n✓ Found ${proposals.length} proposal(s):\n`));
+      for (const p of proposals) {
+        console.log(chalk.cyan(`  ${p.proposalId}`));
+        console.log(chalk.gray(`    Status: ${p.status ?? 'unknown'}`));
+        console.log(chalk.gray(`    Submitted: ${p.timestamp ? new Date(p.timestamp).toISOString() : 'unknown'}`));
+        console.log('');
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(chalk.red(`✗ Failed to list proposals: ${msg}`));
@@ -278,8 +391,43 @@ proposalsCmd
   .description('Get proposal status')
   .action(async (proposalId: string) => {
     try {
-      console.log(chalk.yellow('Not yet available: requires proposal status query infrastructure'));
-      process.exit(1);
+      const coordinatorUrl = process.env.COORDINATOR_HTTP_URL || 'http://localhost:8081';
+
+      console.log(chalk.gray(`Fetching status for proposal ${proposalId}...`));
+
+      // Endpoint: GET /api/proposals/:proposalId
+      const res = await fetch(`${coordinatorUrl}/api/proposals/${encodeURIComponent(proposalId)}`);
+
+      if (res.status === 404) {
+        // Could be missing endpoint or missing proposal — check body
+        const text = await res.text();
+        let parsed: any;
+        try { parsed = JSON.parse(text); } catch { parsed = null; }
+
+        if (!parsed || !parsed.proposalId) {
+          console.log(chalk.yellow('Note: The coordinator does not yet implement GET /api/proposals/:id. This endpoint is needed to query proposal status.'));
+          process.exit(1);
+        }
+
+        console.error(chalk.red(`✗ Proposal not found: ${proposalId}`));
+        process.exit(1);
+      }
+
+      if (!res.ok) {
+        const text = await res.text();
+        console.error(chalk.red(`✗ Coordinator returned ${res.status}: ${text}`));
+        process.exit(1);
+      }
+
+      const proposal = await res.json() as any;
+
+      console.log(chalk.green(`\n✓ Proposal: ${proposal.proposalId}\n`));
+      console.log(chalk.gray(`  Status: ${proposal.status ?? 'unknown'}`));
+      console.log(chalk.gray(`  Researcher: ${proposal.researcher}`));
+      console.log(chalk.gray(`  Submitted: ${proposal.timestamp ? new Date(proposal.timestamp).toISOString() : 'unknown'}`));
+      if (proposal.modifications?.length) {
+        console.log(chalk.gray(`  Modifications: ${proposal.modifications.map((m: any) => `${m.slotId}=${m.proposedValue}`).join(', ')}`));
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(chalk.red(`✗ Failed to get proposal status: ${msg}`));
@@ -299,8 +447,42 @@ program
   .option('--max-memory <size>', 'Max memory per job', '512M')
   .action(async (options: any) => {
     try {
-      console.log(chalk.yellow(`Not yet available: requires P2P node, event loop, and job handling infrastructure`));
-      process.exit(1);
+      // Resolve path to src/index.ts (or compiled index.js) relative to this file
+      const cliDir = new URL('.', import.meta.url).pathname;
+      const indexPath = join(cliDir, '..', 'index.js');
+
+      // Set env vars from options before spawning
+      const env = {
+        ...process.env,
+        NODE_MODE: options.mode,
+        MAX_CONCURRENT_JOBS: options.maxJobs,
+      };
+
+      console.log(chalk.green(`Starting behemoth researcher node (mode: ${options.mode}, maxJobs: ${options.maxJobs})...`));
+
+      // Spawn the main index as a child process so its top-level isMainModule check fires
+      const child = spawn(process.execPath, [indexPath], {
+        stdio: 'inherit',
+        env,
+      });
+
+      child.on('error', (err) => {
+        console.error(chalk.red(`✗ Failed to start node: ${err.message}`));
+        process.exit(1);
+      });
+
+      child.on('exit', (code, signal) => {
+        if (signal) {
+          process.kill(process.pid, signal);
+        } else {
+          process.exit(code ?? 0);
+        }
+      });
+
+      // Forward signals to child
+      for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+        process.on(sig, () => child.kill(sig));
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(chalk.red(`✗ Failed to start node: ${msg}`));
@@ -350,10 +532,52 @@ earningsCmd
 program
   .command('init')
   .description('Initialize node configuration')
-  .action(async () => {
+  .option('--force', 'Overwrite existing configuration')
+  .action(async (options: any) => {
     try {
-      console.log(chalk.yellow('Not yet available: requires configuration schema and interactive setup'));
-      process.exit(1);
+      const configDir = getConfigDir();
+      const walletPath = getWalletPath();
+      const configPath = join(configDir, 'config.json');
+
+      mkdirSync(configDir, { recursive: true });
+
+      // Generate keypair if not already present (or if --force)
+      if (existsSync(walletPath) && !options.force) {
+        console.log(chalk.gray(`Keypair already exists at ${walletPath} (use --force to overwrite)`));
+      } else {
+        const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+
+        const privkeyDer = privateKey.export({ type: 'pkcs8', format: 'der' }) as Buffer;
+        const seed = privkeyDer.slice(privkeyDer.length - 32);
+
+        const pubkeyDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+        const pubkeyBytes = pubkeyDer.slice(pubkeyDer.length - 32);
+
+        // Solana keypair format: 64-byte JSON array [seed(32), pubkey(32)]
+        const keypairBytes = [...seed, ...pubkeyBytes];
+        writeFileSync(walletPath, JSON.stringify(keypairBytes));
+        console.log(chalk.green(`✓ Generated new keypair`));
+        console.log(chalk.gray(`  Saved to ${walletPath}`));
+      }
+
+      // Write config with defaults if not present (or if --force)
+      if (existsSync(configPath) && !options.force) {
+        console.log(chalk.gray(`Config already exists at ${configPath} (use --force to overwrite)`));
+      } else {
+        const config = {
+          coordinatorUrl: process.env.COORDINATOR_HTTP_URL || 'http://localhost:8081',
+          rpcEndpoint: process.env.SOLANA_RPC_URL || 'https://api.devnet.solana.com',
+          mode: 'full',
+          maxConcurrentJobs: 5,
+        };
+        writeFileSync(configPath, JSON.stringify(config, null, 2));
+        console.log(chalk.green(`✓ Created config`));
+        console.log(chalk.gray(`  Saved to ${configPath}`));
+      }
+
+      console.log(chalk.green('\n✓ Initialization complete'));
+      console.log(chalk.gray(`  Config dir: ${configDir}`));
+      console.log(chalk.gray(`  Run 'behemoth run' to start the node`));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(chalk.red(`✗ Failed to initialize: ${msg}`));
