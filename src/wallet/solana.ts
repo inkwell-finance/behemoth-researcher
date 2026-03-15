@@ -337,14 +337,14 @@ const SYSTEM_PROGRAM_ID_BASE58 = '11111111111111111111111111111111';
 /**
  * Derive the Associated Token Account (ATA) address for a given wallet and mint.
  * ATA PDA: seeds = [walletPubkey, TOKEN_PROGRAM_ID, mintPubkey],
- * program = ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJe8bXh
+ * program = ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL
  */
 function deriveAta(
   PublicKey: typeof import('@solana/web3.js').PublicKey,
   walletPubkey: import('@solana/web3.js').PublicKey,
   mintPubkey: import('@solana/web3.js').PublicKey,
 ): import('@solana/web3.js').PublicKey {
-  const ATA_PROGRAM_ID = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJe8bXh');
+  const ATA_PROGRAM_ID = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
   const tokenProgramId = new PublicKey(TOKEN_PROGRAM_ID_BASE58);
   const [ata] = PublicKey.findProgramAddressSync(
     [walletPubkey.toBuffer(), tokenProgramId.toBuffer(), mintPubkey.toBuffer()],
@@ -396,7 +396,8 @@ export interface StakeAsResearcherConfig {
   usdcMint?: string;
   /**
    * Base58 address of the registry's own USDC token account (the vault that holds staked funds).
-   * If omitted, it is derived as the ATA of the registry PDA for the USDC mint.
+   * If omitted, falls back to REGISTRY_USDC env var, then derives as the ATA of the registry
+   * PDA for the USDC mint.  On localnet the vault must already exist (or be auto-created below).
    */
   registryUsdcAccount?: string;
   /** Solana RPC URL. Falls back to SOLANA_RPC_URL env var then devnet. */
@@ -410,7 +411,8 @@ export interface StakeAsComputeConfig {
   usdcMint?: string;
   /**
    * Base58 address of the registry's own USDC token account.
-   * If omitted, it is derived as the ATA of the registry PDA for the USDC mint.
+   * If omitted, falls back to REGISTRY_USDC env var, then derives as the ATA of the registry
+   * PDA for the USDC mint.
    */
   registryUsdcAccount?: string;
   /** Solana RPC URL. Falls back to SOLANA_RPC_URL env var then devnet. */
@@ -424,7 +426,8 @@ export interface ClaimRewardsConfig {
   usdcMint?: string;
   /**
    * Base58 address of the rewards distributor's USDC token account (the vault).
-   * If omitted, it is derived as the ATA of the distributor PDA for the USDC mint.
+   * If omitted, falls back to REWARDS_USDC env var, then derives as the ATA of the
+   * distributor PDA for the USDC mint.
    */
   rewardsUsdcAccount?: string;
   /** Epoch number to claim rewards for. */
@@ -434,13 +437,59 @@ export interface ClaimRewardsConfig {
 }
 
 /**
+ * Build an SPL Associated Token Account creation instruction (idempotent variant).
+ *
+ * Uses the `create_idempotent` instruction (discriminator 1) from the Associated
+ * Token Account program so the instruction is a no-op when the account already exists.
+ * This avoids a separate on-chain existence check and makes the function safe to call
+ * on localnet where vaults may not have been set up yet.
+ *
+ * ATA program instruction layout:
+ *   1 byte: 0x01  (create_idempotent)
+ *
+ * Accounts:
+ *   0. payer          — signer, writable (pays rent)
+ *   1. ata            — writable (the account to create)
+ *   2. owner          — not signer, not writable
+ *   3. mint           — not signer, not writable
+ *   4. system_program — not signer, not writable
+ *   5. token_program  — not signer, not writable
+ */
+function makeCreateAtaIdempotentInstruction(
+  TransactionInstruction: typeof import('@solana/web3.js').TransactionInstruction,
+  PublicKey: typeof import('@solana/web3.js').PublicKey,
+  payer: import('@solana/web3.js').PublicKey,
+  ata: import('@solana/web3.js').PublicKey,
+  owner: import('@solana/web3.js').PublicKey,
+  mint: import('@solana/web3.js').PublicKey,
+): import('@solana/web3.js').TransactionInstruction {
+  const ATA_PROGRAM_ID = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
+  const tokenProgramId = new PublicKey(TOKEN_PROGRAM_ID_BASE58);
+  const systemProgramId = new PublicKey(SYSTEM_PROGRAM_ID_BASE58);
+
+  return new TransactionInstruction({
+    programId: ATA_PROGRAM_ID,
+    keys: [
+      { pubkey: payer,           isSigner: true,  isWritable: true  }, // payer
+      { pubkey: ata,             isSigner: false, isWritable: true  }, // ata
+      { pubkey: owner,           isSigner: false, isWritable: false }, // owner
+      { pubkey: mint,            isSigner: false, isWritable: false }, // mint
+      { pubkey: systemProgramId, isSigner: false, isWritable: false }, // system_program
+      { pubkey: tokenProgramId,  isSigner: false, isWritable: false }, // token_program
+    ],
+    // 0x01 = create_idempotent (no-op if account exists)
+    data: Buffer.from([1]),
+  });
+}
+
+/**
  * Stake USDC as a researcher by calling the registry program's
  * `register_researcher` instruction.
  *
  * Instruction layout (Anchor):
  *   [8-byte discriminator] [u64 amount (little-endian)]
  *
- * Accounts (in order, matching RegisterResearcher context):
+ * Accounts (in order, matching RegisterResearcher context in registry IDL):
  *   0. registry          PDA [b"registry"]                    — not signer, not writable
  *   1. researcher        PDA [b"researcher", user]            — not signer, writable (init)
  *   2. user_usdc         user's USDC ATA                      — not signer, writable
@@ -448,6 +497,10 @@ export interface ClaimRewardsConfig {
  *   4. user              wallet                               — signer, writable
  *   5. token_program     SPL Token program                    — not signer, not writable
  *   6. system_program    System program                       — not signer, not writable
+ *
+ * On localnet the user's USDC ATA and the registry vault may not yet exist.
+ * This function prepends idempotent ATA-creation instructions for both so that
+ * the stake call works in a fresh localnet environment without manual setup.
  *
  * @param wallet  - loaded wallet used for signing
  * @param amount  - stake amount in USDC base units (6 decimals)
@@ -490,10 +543,18 @@ export async function stakeAsResearcher(
   // User's USDC ATA
   const userUsdcAta = deriveAta(PublicKey, walletPubkey, usdcMint);
 
-  // Registry's USDC token account — caller-supplied or derived as registry PDA's ATA
-  const registryUsdcPubkey = cfg.registryUsdcAccount
-    ? new PublicKey(cfg.registryUsdcAccount)
+  // Registry's USDC token account.
+  // Resolution order: cfg arg → REGISTRY_USDC env var → derived ATA of registry PDA.
+  const registryUsdcStr =
+    cfg.registryUsdcAccount ?? process.env.REGISTRY_USDC;
+  const registryUsdcPubkey = registryUsdcStr
+    ? new PublicKey(registryUsdcStr)
     : deriveAta(PublicKey, registryPda, usdcMint);
+
+  logger.debug(
+    { registryUsdc: registryUsdcPubkey.toBase58(), source: registryUsdcStr ? 'explicit' : 'derived-ata' },
+    'stakeAsResearcher: resolved registry_usdc',
+  );
 
   // Build data: 8-byte discriminator + u64 amount (little-endian)
   const disc = anchorDiscriminator('register_researcher');
@@ -501,16 +562,34 @@ export async function stakeAsResearcher(
   amountBuf.writeBigUInt64LE(BigInt(amount), 0);
   const data = Buffer.concat([disc, amountBuf]);
 
-  const instruction = new TransactionInstruction({
+  // Idempotent ATA setup instructions — these are no-ops if the accounts already exist.
+  // Required on localnet where neither the user's ATA nor the registry vault may exist yet.
+  const createUserAtaIx = makeCreateAtaIdempotentInstruction(
+    TransactionInstruction, PublicKey,
+    walletPubkey,   // payer
+    userUsdcAta,    // ata to create
+    walletPubkey,   // owner
+    usdcMint,
+  );
+  const createRegistryAtaIx = makeCreateAtaIdempotentInstruction(
+    TransactionInstruction, PublicKey,
+    walletPubkey,        // payer (wallet pays for vault creation on localnet)
+    registryUsdcPubkey,  // ata to create
+    registryPda,         // owner = registry PDA
+    usdcMint,
+  );
+
+  // register_researcher instruction with accounts in IDL order
+  const registerIx = new TransactionInstruction({
     programId: registryProgramId,
     keys: [
-      { pubkey: registryPda,        isSigner: false, isWritable: false },
-      { pubkey: researcherPda,      isSigner: false, isWritable: true  },
-      { pubkey: userUsdcAta,        isSigner: false, isWritable: true  },
-      { pubkey: registryUsdcPubkey, isSigner: false, isWritable: true  },
-      { pubkey: walletPubkey,       isSigner: true,  isWritable: true  },
-      { pubkey: tokenProgramId,     isSigner: false, isWritable: false },
-      { pubkey: systemProgramId,    isSigner: false, isWritable: false },
+      { pubkey: registryPda,        isSigner: false, isWritable: false }, // 0. registry
+      { pubkey: researcherPda,      isSigner: false, isWritable: true  }, // 1. researcher
+      { pubkey: userUsdcAta,        isSigner: false, isWritable: true  }, // 2. user_usdc
+      { pubkey: registryUsdcPubkey, isSigner: false, isWritable: true  }, // 3. registry_usdc
+      { pubkey: walletPubkey,       isSigner: true,  isWritable: true  }, // 4. user
+      { pubkey: tokenProgramId,     isSigner: false, isWritable: false }, // 5. token_program
+      { pubkey: systemProgramId,    isSigner: false, isWritable: false }, // 6. system_program
     ],
     data,
   });
@@ -518,7 +597,8 @@ export async function stakeAsResearcher(
   const txId = await withRetry(async () => {
     const { blockhash } = await connection.getLatestBlockhash('confirmed');
     const tx = new Transaction({ recentBlockhash: blockhash, feePayer: walletPubkey });
-    tx.add(instruction);
+    // Prepend ATA setup so the vault and user token account exist before the stake transfer.
+    tx.add(createUserAtaIx, createRegistryAtaIx, registerIx);
 
     const msgBytes = tx.serializeMessage();
     const signatureBytes = await wallet.sign(msgBytes);
@@ -547,7 +627,7 @@ export async function stakeAsResearcher(
  * Instruction layout (Anchor):
  *   [8-byte discriminator] [u64 amount (little-endian)]
  *
- * Accounts (in order, matching RegisterCompute context):
+ * Accounts (in order, matching RegisterCompute context in registry IDL):
  *   0. registry          PDA [b"registry"]                    — not signer, not writable
  *   1. compute_node      PDA [b"compute", user]               — not signer, writable (init)
  *   2. user_usdc         user's USDC ATA                      — not signer, writable
@@ -555,6 +635,10 @@ export async function stakeAsResearcher(
  *   4. user              wallet                               — signer, writable
  *   5. token_program     SPL Token program                    — not signer, not writable
  *   6. system_program    System program                       — not signer, not writable
+ *
+ * On localnet the user's USDC ATA and the registry vault may not yet exist.
+ * This function prepends idempotent ATA-creation instructions for both so that
+ * the stake call works in a fresh localnet environment without manual setup.
  *
  * @param wallet  - loaded wallet used for signing
  * @param amount  - stake amount in USDC base units (6 decimals)
@@ -597,26 +681,51 @@ export async function stakeAsCompute(
   // User's USDC ATA
   const userUsdcAta = deriveAta(PublicKey, walletPubkey, usdcMint);
 
-  // Registry's USDC token account — caller-supplied or derived as registry PDA's ATA
-  const registryUsdcPubkey = cfg.registryUsdcAccount
-    ? new PublicKey(cfg.registryUsdcAccount)
+  // Registry's USDC token account.
+  // Resolution order: cfg arg → REGISTRY_USDC env var → derived ATA of registry PDA.
+  const registryUsdcStr =
+    cfg.registryUsdcAccount ?? process.env.REGISTRY_USDC;
+  const registryUsdcPubkey = registryUsdcStr
+    ? new PublicKey(registryUsdcStr)
     : deriveAta(PublicKey, registryPda, usdcMint);
+
+  logger.debug(
+    { registryUsdc: registryUsdcPubkey.toBase58(), source: registryUsdcStr ? 'explicit' : 'derived-ata' },
+    'stakeAsCompute: resolved registry_usdc',
+  );
 
   const disc = anchorDiscriminator('register_compute');
   const amountBuf = Buffer.alloc(8);
   amountBuf.writeBigUInt64LE(BigInt(amount), 0);
   const data = Buffer.concat([disc, amountBuf]);
 
-  const instruction = new TransactionInstruction({
+  // Idempotent ATA setup instructions — no-ops if the accounts already exist.
+  const createUserAtaIx = makeCreateAtaIdempotentInstruction(
+    TransactionInstruction, PublicKey,
+    walletPubkey,
+    userUsdcAta,
+    walletPubkey,
+    usdcMint,
+  );
+  const createRegistryAtaIx = makeCreateAtaIdempotentInstruction(
+    TransactionInstruction, PublicKey,
+    walletPubkey,
+    registryUsdcPubkey,
+    registryPda,
+    usdcMint,
+  );
+
+  // register_compute instruction with accounts in IDL order
+  const registerIx = new TransactionInstruction({
     programId: registryProgramId,
     keys: [
-      { pubkey: registryPda,        isSigner: false, isWritable: false },
-      { pubkey: computeNodePda,     isSigner: false, isWritable: true  },
-      { pubkey: userUsdcAta,        isSigner: false, isWritable: true  },
-      { pubkey: registryUsdcPubkey, isSigner: false, isWritable: true  },
-      { pubkey: walletPubkey,       isSigner: true,  isWritable: true  },
-      { pubkey: tokenProgramId,     isSigner: false, isWritable: false },
-      { pubkey: systemProgramId,    isSigner: false, isWritable: false },
+      { pubkey: registryPda,        isSigner: false, isWritable: false }, // 0. registry
+      { pubkey: computeNodePda,     isSigner: false, isWritable: true  }, // 1. compute_node
+      { pubkey: userUsdcAta,        isSigner: false, isWritable: true  }, // 2. user_usdc
+      { pubkey: registryUsdcPubkey, isSigner: false, isWritable: true  }, // 3. registry_usdc
+      { pubkey: walletPubkey,       isSigner: true,  isWritable: true  }, // 4. user
+      { pubkey: tokenProgramId,     isSigner: false, isWritable: false }, // 5. token_program
+      { pubkey: systemProgramId,    isSigner: false, isWritable: false }, // 6. system_program
     ],
     data,
   });
@@ -624,7 +733,7 @@ export async function stakeAsCompute(
   const txId = await withRetry(async () => {
     const { blockhash } = await connection.getLatestBlockhash('confirmed');
     const tx = new Transaction({ recentBlockhash: blockhash, feePayer: walletPubkey });
-    tx.add(instruction);
+    tx.add(createUserAtaIx, createRegistryAtaIx, registerIx);
 
     const msgBytes = tx.serializeMessage();
     const signatureBytes = await wallet.sign(msgBytes);
@@ -653,7 +762,7 @@ export async function stakeAsCompute(
  * Instruction layout (Anchor):
  *   [8-byte discriminator] [u64 epoch (little-endian)]
  *
- * Accounts (in order, matching Claim context):
+ * Accounts (in order, matching Claim context in rewards IDL):
  *   0. distributor   PDA [b"distributor"]                             — not signer, not writable
  *   1. epoch_data    PDA [b"epoch", epoch.to_le_bytes()]              — not signer, not writable
  *   2. user_claim    PDA [b"claim", user, epoch.to_le_bytes()]        — not signer, writable
@@ -663,6 +772,9 @@ export async function stakeAsCompute(
  *   6. token_program SPL Token program                                — not signer, not writable
  *
  * Requires that `calculate_share` has already been called for this user + epoch.
+ *
+ * On localnet the user's USDC ATA may not yet exist.  This function prepends an
+ * idempotent ATA-creation instruction so the claim succeeds in a fresh environment.
  *
  * @param wallet  - loaded wallet used for signing
  * @param cfg     - program IDs, mint, epoch number, and optional overrides
@@ -712,25 +824,43 @@ export async function claimRewards(
   // User's USDC ATA
   const userUsdcAta = deriveAta(PublicKey, walletPubkey, usdcMint);
 
-  // Rewards distributor's USDC vault — caller-supplied or derived as distributor PDA's ATA
-  const rewardsUsdcPubkey = cfg.rewardsUsdcAccount
-    ? new PublicKey(cfg.rewardsUsdcAccount)
+  // Rewards distributor's USDC vault.
+  // Resolution order: cfg arg → REWARDS_USDC env var → derived ATA of distributor PDA.
+  const rewardsUsdcStr =
+    cfg.rewardsUsdcAccount ?? process.env.REWARDS_USDC;
+  const rewardsUsdcPubkey = rewardsUsdcStr
+    ? new PublicKey(rewardsUsdcStr)
     : deriveAta(PublicKey, distributorPda, usdcMint);
+
+  logger.debug(
+    { rewardsUsdc: rewardsUsdcPubkey.toBase58(), source: rewardsUsdcStr ? 'explicit' : 'derived-ata' },
+    'claimRewards: resolved rewards_usdc',
+  );
 
   // Build data: 8-byte discriminator + u64 epoch (little-endian)
   const disc = anchorDiscriminator('claim');
   const data = Buffer.concat([disc, epochBuf]);
 
-  const instruction = new TransactionInstruction({
+  // Ensure the user's USDC ATA exists before attempting the claim transfer.
+  const createUserAtaIx = makeCreateAtaIdempotentInstruction(
+    TransactionInstruction, PublicKey,
+    walletPubkey,
+    userUsdcAta,
+    walletPubkey,
+    usdcMint,
+  );
+
+  // claim instruction with accounts in IDL order
+  const claimIx = new TransactionInstruction({
     programId: rewardsProgramId,
     keys: [
-      { pubkey: distributorPda,   isSigner: false, isWritable: false },
-      { pubkey: epochDataPda,     isSigner: false, isWritable: false },
-      { pubkey: userClaimPda,     isSigner: false, isWritable: true  },
-      { pubkey: rewardsUsdcPubkey, isSigner: false, isWritable: true },
-      { pubkey: userUsdcAta,      isSigner: false, isWritable: true  },
-      { pubkey: walletPubkey,     isSigner: true,  isWritable: false },
-      { pubkey: tokenProgramId,   isSigner: false, isWritable: false },
+      { pubkey: distributorPda,    isSigner: false, isWritable: false }, // 0. distributor
+      { pubkey: epochDataPda,      isSigner: false, isWritable: false }, // 1. epoch_data
+      { pubkey: userClaimPda,      isSigner: false, isWritable: true  }, // 2. user_claim
+      { pubkey: rewardsUsdcPubkey, isSigner: false, isWritable: true  }, // 3. rewards_usdc
+      { pubkey: userUsdcAta,       isSigner: false, isWritable: true  }, // 4. user_usdc
+      { pubkey: walletPubkey,      isSigner: true,  isWritable: false }, // 5. user
+      { pubkey: tokenProgramId,    isSigner: false, isWritable: false }, // 6. token_program
     ],
     data,
   });
@@ -738,7 +868,7 @@ export async function claimRewards(
   const txId = await withRetry(async () => {
     const { blockhash } = await connection.getLatestBlockhash('confirmed');
     const tx = new Transaction({ recentBlockhash: blockhash, feePayer: walletPubkey });
-    tx.add(instruction);
+    tx.add(createUserAtaIx, claimIx);
 
     const msgBytes = tx.serializeMessage();
     const signatureBytes = await wallet.sign(msgBytes);

@@ -160,17 +160,25 @@ program
         rpcEndpoint: process.env.SOLANA_RPC_URL || 'https://api.devnet.solana.com',
       });
 
-      const vaultProgramId = process.env.VAULT_PROGRAM_ID || 'HjRYqhwXQkQhqEEe3V21Kp2d81FZhNHhxVjdQv7xbMgg';
-
       if (type === 'researcher') {
         console.log(chalk.gray(`Staking ${amount} lamports as researcher...`));
-        const result = await stakeAsResearcher(wallet, amount, vaultProgramId);
+        const result = await stakeAsResearcher(wallet, amount, {
+          registryProgramId: process.env.REGISTRY_PROGRAM_ID,
+          usdcMint: process.env.USDC_MINT,
+          registryUsdcAccount: process.env.REGISTRY_USDC,
+          rpcEndpoint: process.env.SOLANA_RPC_URL,
+        });
         console.log(chalk.green('✓ Staked successfully as researcher'));
         console.log(chalk.gray(`Transaction ID: ${result.txId}`));
         console.log(chalk.gray(`Shares: ${result.shares}`));
       } else {
         console.log(chalk.gray(`Staking ${amount} lamports as compute provider...`));
-        const result = await stakeAsCompute(wallet, amount, vaultProgramId);
+        const result = await stakeAsCompute(wallet, amount, {
+          registryProgramId: process.env.REGISTRY_PROGRAM_ID,
+          usdcMint: process.env.USDC_MINT,
+          registryUsdcAccount: process.env.REGISTRY_USDC,
+          rpcEndpoint: process.env.SOLANA_RPC_URL,
+        });
         console.log(chalk.green('✓ Staked successfully as compute provider'));
         console.log(chalk.gray(`Transaction ID: ${result.txId}`));
       }
@@ -502,10 +510,11 @@ earningsCmd
   .command('total')
   .description('View total earnings')
   .option('--keypair <path>', 'Path to keypair file')
+  .option('--epoch <epoch>', 'Epoch number to claim rewards for (default: 0)', '0')
   .action(async (options: any) => {
     try {
       const keypairPath = options.keypair || getWalletPath();
-      const rewardsProgramId = process.env.REWARDS_PROGRAM_ID || '11111111111111111111111111111111';
+      const epoch = parseInt(options.epoch, 10) || 0;
 
       const wallet = await loadWallet({
         keypairPath,
@@ -513,7 +522,13 @@ earningsCmd
       });
 
       console.log(chalk.gray('Claiming rewards...'));
-      const result = await claimRewards(wallet, rewardsProgramId);
+      const result = await claimRewards(wallet, {
+        rewardsProgramId: process.env.REWARDS_PROGRAM_ID,
+        usdcMint: process.env.USDC_MINT,
+        rewardsUsdcAccount: process.env.REWARDS_USDC,
+        rpcEndpoint: process.env.SOLANA_RPC_URL,
+        epoch,
+      });
 
       console.log(chalk.green('✓ Rewards claimed successfully'));
       console.log(chalk.gray(`Transaction ID: ${result.txId}`));
